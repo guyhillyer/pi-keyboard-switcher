@@ -47,6 +47,14 @@ HS_ERR_UNSUPPORTED = 0x03
 DATA_INPUT = 0xA1
 DATA_OUTPUT = 0xA2
 
+# A trackball reports up to 1000 times a second; merge motion into at most
+# one report per interval so the Bluetooth link isn't flooded.
+MOUSE_INTERVAL_MS = 8
+
+
+def _clamp(v, lim):
+    return max(-lim, min(lim, v))
+
 
 def bluetoothd_input_plugin_disabled():
     """True if bluetoothd runs with the classic 'input' plugin disabled,
@@ -201,6 +209,9 @@ class HidSession:
         self.state = hid.KeyboardState()
         self.leds = 0
         self.closed = False
+        self.buttons = 0
+        self.motion = [0, 0, 0, 0]       # dx, dy, wheel, pan not yet sent
+        self.motion_timer = None
 
     @property
     def ready(self):
@@ -290,6 +301,8 @@ class HidSession:
                 body = self.state.keyboard_report()
             elif rtype == 0x01 and rid == hid.REPORT_ID_CONSUMER and self.report_mode:
                 body = self.state.consumer_report()
+            elif rtype == 0x01 and rid == hid.REPORT_ID_MOUSE and self.report_mode:
+                body = hid.mouse_report(self.buttons)
             elif rtype == 0x02 and rid == hid.REPORT_ID_KEYBOARD:
                 body = bytes([self.leds])
             else:
@@ -318,6 +331,14 @@ class HidSession:
             self.close()
 
     def key_event(self, code, pressed):
+        if code in hid.MOUSE_BUTTON_BITS:
+            bit = hid.MOUSE_BUTTON_BITS[code]
+            new = (self.buttons | bit) if pressed else (self.buttons & ~bit)
+            if new != self.buttons:
+                self._flush_motion()      # motion before the click, in order
+                self.buttons = new
+                self._send_mouse(0, 0, 0, 0)
+            return
         which = self.state.handle(code, pressed)
         if which == "keyboard":
             self.send_keyboard()
@@ -329,18 +350,58 @@ class HidSession:
         rid = bytes([hid.REPORT_ID_KEYBOARD]) if self.report_mode else b""
         self._send_intr(bytes([DATA_INPUT]) + rid + self.state.keyboard_report())
 
+    def _send_mouse(self, dx, dy, wheel, pan):
+        if self.report_mode:  # boot protocol only covers the keyboard
+            self._send_intr(bytes([DATA_INPUT, hid.REPORT_ID_MOUSE])
+                            + hid.mouse_report(self.buttons, dx, dy, wheel, pan))
+
+    def mouse_motion(self, dx, dy, wheel, pan):
+        m = self.motion
+        m[0] += dx
+        m[1] += dy
+        m[2] += wheel
+        m[3] += pan
+        if self.motion_timer is None:
+            # Idle link: send right away, then rate-limit what follows.
+            self._flush_motion()
+            self.motion_timer = GLib.timeout_add(MOUSE_INTERVAL_MS, self._on_motion_timer)
+
+    def _on_motion_timer(self):
+        if any(self.motion) and self.ready:
+            self._flush_motion()
+            return True
+        self.motion_timer = None
+        return False
+
+    def _flush_motion(self):
+        m = self.motion
+        while any(m) and self.ready:
+            parts = [_clamp(m[0], 32767), _clamp(m[1], 32767),
+                     _clamp(m[2], 127), _clamp(m[3], 127)]
+            for i, p in enumerate(parts):
+                m[i] -= p
+            self._send_mouse(*parts)
+
     def release_all(self):
         had_consumer = self.state.consumer != 0
+        had_buttons = self.buttons != 0
         self.state.reset()
+        self.buttons = 0
+        self.motion = [0, 0, 0, 0]
         if self.ready:
             self.send_keyboard()
             if had_consumer and self.report_mode:
                 self._send_intr(bytes([DATA_INPUT, hid.REPORT_ID_CONSUMER, 0, 0]))
+            if had_buttons:
+                self._send_mouse(0, 0, 0, 0)
 
     def close(self):
         if self.closed:
             return
         self.closed = True
+        if self.motion_timer:
+            GLib.source_remove(self.motion_timer)
+            self.motion_timer = None
         for w in self.watches:
             GLib.source_remove(w)
         self.watches = []

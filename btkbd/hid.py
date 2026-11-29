@@ -10,6 +10,7 @@ from evdev import ecodes as e
 # ---------------------------------------------------------------------------
 REPORT_ID_KEYBOARD = 1
 REPORT_ID_CONSUMER = 2
+REPORT_ID_MOUSE = 3
 
 REPORT_DESCRIPTOR = bytes([
     0x05, 0x01,        # Usage Page (Generic Desktop)
@@ -57,6 +58,44 @@ REPORT_DESCRIPTOR = bytes([
     0x75, 0x10,        #   Report Size (16)
     0x95, 0x01,        #   Report Count (1)
     0x81, 0x00,        #   Input (Data, Array)
+    0xC0,              # End Collection
+
+    0x05, 0x01,        # Usage Page (Generic Desktop)
+    0x09, 0x02,        # Usage (Mouse)
+    0xA1, 0x01,        # Collection (Application)
+    0x85, 0x03,        #   Report ID (3)
+    0x09, 0x01,        #   Usage (Pointer)
+    0xA1, 0x00,        #   Collection (Physical)
+    0x05, 0x09,        #     Usage Page (Button)
+    0x19, 0x01,        #     Usage Minimum (1)
+    0x29, 0x05,        #     Usage Maximum (5)
+    0x15, 0x00,        #     Logical Minimum (0)
+    0x25, 0x01,        #     Logical Maximum (1)
+    0x95, 0x05,        #     Report Count (5)
+    0x75, 0x01,        #     Report Size (1)
+    0x81, 0x02,        #     Input (Data, Variable, Absolute)  ; buttons
+    0x95, 0x01,        #     Report Count (1)
+    0x75, 0x03,        #     Report Size (3)
+    0x81, 0x01,        #     Input (Constant)                  ; padding
+    0x05, 0x01,        #     Usage Page (Generic Desktop)
+    0x09, 0x30,        #     Usage (X)
+    0x09, 0x31,        #     Usage (Y)
+    0x16, 0x01, 0x80,  #     Logical Minimum (-32767)
+    0x26, 0xFF, 0x7F,  #     Logical Maximum (32767)
+    0x75, 0x10,        #     Report Size (16)
+    0x95, 0x02,        #     Report Count (2)
+    0x81, 0x06,        #     Input (Data, Variable, Relative)  ; X, Y
+    0x09, 0x38,        #     Usage (Wheel)
+    0x15, 0x81,        #     Logical Minimum (-127)
+    0x25, 0x7F,        #     Logical Maximum (127)
+    0x75, 0x08,        #     Report Size (8)
+    0x95, 0x01,        #     Report Count (1)
+    0x81, 0x06,        #     Input (Data, Variable, Relative)  ; wheel
+    0x05, 0x0C,        #     Usage Page (Consumer)
+    0x0A, 0x38, 0x02,  #     Usage (AC Pan)
+    0x95, 0x01,        #     Report Count (1)
+    0x81, 0x06,        #     Input (Data, Variable, Relative)  ; horizontal wheel
+    0xC0,              #   End Collection
     0xC0,              # End Collection
 ])
 
@@ -106,7 +145,7 @@ def sdp_record_xml(name="Pi Bluetooth Keyboard"):
   <attribute id="0x0101"><text value="Keyboard" /></attribute>
   <attribute id="0x0102"><text value="Raspberry Pi" /></attribute>
   <attribute id="0x0201"><uint16 value="0x0111" /></attribute>
-  <attribute id="0x0202"><uint8 value="0x40" /></attribute>
+  <attribute id="0x0202"><uint8 value="0xc0" /></attribute>
   <attribute id="0x0203"><uint8 value="0x00" /></attribute>
   <attribute id="0x0204"><boolean value="true" /></attribute>
   <attribute id="0x0205"><boolean value="true" /></attribute>
@@ -187,6 +226,21 @@ CONSUMER_USAGE = {
     e.KEY_SEARCH: 0x221, e.KEY_HOMEPAGE: 0x223, e.KEY_BACK: 0x224,
     e.KEY_FORWARD: 0x225, e.KEY_REFRESH: 0x227, e.KEY_BOOKMARKS: 0x22A,
 }
+
+
+MOUSE_BUTTON_BITS = {
+    e.BTN_LEFT: 0x01, e.BTN_RIGHT: 0x02, e.BTN_MIDDLE: 0x04,
+    e.BTN_SIDE: 0x08, e.BTN_EXTRA: 0x10,
+}
+
+
+def mouse_report(buttons, dx=0, dy=0, wheel=0, pan=0):
+    """Payload for REPORT_ID_MOUSE (without report ID). Values must already
+    be within range: dx/dy +-32767, wheel/pan +-127."""
+    return (bytes([buttons]) + dx.to_bytes(2, "little", signed=True)
+            + dy.to_bytes(2, "little", signed=True)
+            + wheel.to_bytes(1, "little", signed=True)
+            + pan.to_bytes(1, "little", signed=True))
 
 
 class KeyboardState:

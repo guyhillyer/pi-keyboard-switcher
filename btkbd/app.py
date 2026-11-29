@@ -16,7 +16,7 @@ from dbus.mainloop.glib import DBusGMainLoop  # noqa: E402
 from evdev import ecodes as e  # noqa: E402
 
 from . import bt  # noqa: E402
-from .capture import KeyboardCapture  # noqa: E402
+from .capture import InputCapture  # noqa: E402
 
 log = logging.getLogger("btkbd")
 
@@ -61,7 +61,9 @@ class App:
         self.prompt_dialog = None
         self.discover_timer = None
 
-        self.capture = KeyboardCapture(self.on_local_key, on_lost=self.on_keyboard_lost)
+        self.capture = InputCapture(self.on_local_key, self.on_local_motion,
+                                    on_lost=self.on_device_lost)
+        self.capture.include_mice = bool(self.cfg.get("mouse", True))
 
         self.bus = dbus.SystemBus()
         self.bluez = bt.Bluez(self.bus)
@@ -146,6 +148,12 @@ class App:
         self.panel.add(pbox)
         outer.pack_start(self.panel, False, False, 0)
 
+        self.mouse_check = Gtk.CheckButton(
+            label="Also send the mouse / trackball (press and release Ctrl+Alt to get it back)")
+        self.mouse_check.set_active(self.capture.include_mice)
+        self.mouse_check.connect("toggled", self.on_mouse_toggled)
+        outer.pack_start(self.mouse_check, False, False, 0)
+
         # Paired computers
         hdr = Gtk.Label(xalign=0)
         hdr.set_markup("<b>Paired devices</b>")
@@ -199,9 +207,14 @@ class App:
                    "Pair a computer, or press Connect next to a paired one.")
         elif self.capture.active:
             ctx.add_class("capturing")
-            title = f"Typing on {name}"
-            sub = ("All keyboard input goes to the remote computer.\n"
-                   "Click outside this window, or press and release Ctrl+Alt, to stop.")
+            if self.capture.mice_captured:
+                title = f"Controlling {name}"
+                sub = ("Keyboard and mouse go to the remote computer.\n"
+                       "Press and release Ctrl+Alt to get them back.")
+            else:
+                title = f"Typing on {name}"
+                sub = ("All keyboard input goes to the remote computer.\n"
+                       "Click outside this window, or press and release Ctrl+Alt, to stop.")
         elif self.paused:
             ctx.add_class("paused")
             title = "Paused"
@@ -209,7 +222,7 @@ class App:
         elif self.win.is_active():
             ctx.add_class("waiting")
             title = "Release all keys…"
-            sub = "Capture starts as soon as no keys are held."
+            sub = "Capture starts as soon as no keys or buttons are held."
         else:
             title = f"Connected to {name}"
             sub = "Click this window to type on it."
@@ -500,14 +513,29 @@ class App:
         return False
 
     # ------------------------------------------------------------- capture
-    def on_keyboard_lost(self, all_gone):
-        # Key-ups from a vanished keyboard will never arrive: release everything.
+    def on_device_lost(self, all_gone):
+        # Key-ups from a vanished device will never arrive: release everything.
         self.down.clear()
         self.chord_armed = self.chord_spoiled = False
         if self.session:
             self.session.release_all()
         if all_gone:
             self.update_capture()
+
+    def on_mouse_toggled(self, check):
+        self.capture.include_mice = check.get_active()
+        self.cfg["mouse"] = self.capture.include_mice
+        save_config(self.cfg)
+        # Re-grab (or restart a pending grab) with the new device set.
+        self.capture.stop()
+        self.down.clear()
+        if self.session:
+            self.session.release_all()
+        self.update_capture()
+
+    def on_local_motion(self, dx, dy, wheel, hwheel):
+        if self.session:
+            self.session.mouse_motion(dx, dy, wheel, hwheel)
 
     def on_focus_changed(self):
         log.debug("window %s", "focused" if self.win.is_active() else "unfocused")
