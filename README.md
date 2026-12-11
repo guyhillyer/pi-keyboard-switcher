@@ -1,9 +1,9 @@
 # Pi Bluetooth Keyboard
 
-Turns the Raspberry Pi 500+ into a Bluetooth keyboard and mouse for another
-computer. While the **Bluetooth Keyboard** window has focus, every key you
-type, and optionally the trackball or mouse, goes to the remote computer. The
-other computer sees an ordinary Bluetooth keyboard with a built-in pointing
+Turns the Raspberry Pi 500+ into a Bluetooth KVM switch. Its keyboard, and
+optionally its trackball or mouse, can be switched between the Pi itself and
+several paired computers or tablets, all connected at the same time. Each
+remote computer sees an ordinary Bluetooth keyboard with a built-in pointing
 device, so it needs no special software.
 
 ## One-time setup
@@ -20,8 +20,10 @@ This makes three changes:
   connecting to keyboards. A keyboard must own those channels itself. The cost
   is that the Pi can no longer use *classic* Bluetooth keyboards and mice.
   BLE ones, audio and everything else still work.
-* **Sets `Class = 0x000540` in `/etc/bluetooth/main.conf`**, so other computers
-  see the Pi as a keyboard. A backup is saved as `main.conf.btkbd-backup`.
+* **Sets `Class = 0x0005C0` in `/etc/bluetooth/main.conf`**, so other computers
+  see the Pi as a keyboard with a pointing device. A backup is saved as
+  `main.conf.btkbd-backup`. Re-running the script updates the line written
+  by an earlier version (`0x000540`); no re-pairing is needed.
 * **Adds a "Bluetooth Keyboard" entry** to the desktop menu.
 
 To undo all of it, run `sudo ./setup.sh --uninstall`.
@@ -29,31 +31,73 @@ To undo all of it, run `sudo ./setup.sh --uninstall`.
 ## Usage
 
 Start the app with `./bt-keyboard`, or from the menu. Add `-v` for debug
-logging.
+logging, or `--minimized` to start with the window minimized. The app must be
+running for switching to work, but its window doesn't need focus.
 
-1. **Pair:** click **Pair new computer…**. The Pi stays discoverable for 3
-   minutes under its Bluetooth name. On the Mint computer, open Bluetooth
-   settings and pair with it. Confirm the matching 6-digit code on both
-   screens.
-2. **Type:** once connected, click the app window. The panel turns green and
-   all keys go to the remote computer, including media keys and the Caps Lock
-   LED state.
-3. **Mouse:** with **Also send the mouse / trackball** ticked (the default),
-   the trackball moves the remote pointer too: buttons, scroll ring and all.
-   Untick it to keep the trackball on the Pi.
-4. **Stop:** press and release **Ctrl+Alt** together, with no other key. The
-   panel turns yellow and the keyboard and trackball work on the Pi again.
-   Click the panel, or re-focus the window, to resume. If the mouse isn't
-   being sent, clicking another window also stops capture.
+### Pairing
+
+Click **Pair new computer…**. The Pi stays discoverable for 3 minutes under
+its Bluetooth name.
+
+* **Mint and other Linux:** open Bluetooth settings and pair with the Pi.
+  Confirm the matching 6-digit code on both screens.
+* **iPad:** Settings → Bluetooth, tap the Pi. Confirm the code, or type the
+  code the iPad shows into the dialog on the Pi.
+
+If the computer doesn't connect by itself after pairing, click Connect for the
+Pi in its Bluetooth settings.
+
+**Linux computers must trust the Pi**, or they refuse connections started by
+the Pi (their log says "Authentication attempt without agent ... Access
+denied"). Switching to a computer that isn't connected, and reconnecting
+after the app restarts, both rely on the Pi connecting. Run this once on the
+computer, using the Pi's address (shown in the app's message, or by
+`bluetoothctl show` on the Pi):
+
+```sh
+bluetoothctl trust <Pi address>
+```
+
+### Switching
+
+Each computer gets a **slot** (1–9), shown in the list and in the window. The
+first computer to connect gets slot 1, the next slot 2, and so on; change it
+with the slot selector in the list.
+
+| Keys | Does |
+|---|---|
+| **Ctrl+Alt+1** … **Ctrl+Alt+9** | Send the keyboard (and mouse) to that slot's computer |
+| **Ctrl+Alt+0**, or tap **Ctrl+Alt** alone | Back to the Pi |
+
+The digit is never sent to any computer. Shortcuts that merely *contain*
+Ctrl+Alt, such as Ctrl+Alt+T, still reach the computer in use. A label in
+the middle of the Pi's screen confirms each switch. The **Use** buttons in the
+list do the same.
+
+* **Mouse:** with **Also send the mouse / trackball** ticked (the default),
+  the trackball goes with the keyboard. Untick it to keep the trackball on the
+  Pi; then you can still click around on the Pi while typing elsewhere.
+* **Keys held while switching** are released on the computer you leave. When
+  switching away from the Pi, the switch completes once you let go of all
+  keys and buttons.
+* **Asleep or disconnected:** if the selected computer isn't connected (iPads
+  drop idle keyboards to save power), the first key press reconnects, like a
+  real Bluetooth keyboard waking up. That key is lost. If the computer can't
+  be reached, the app switches back to the Pi and says why.
+* **Pairing prompts** switch back to the Pi automatically, so you can answer
+  them.
+
+At startup the app connects to every computer that has a slot.
 
 **Upgrading from the keyboard-only version:** the remote computer stores the
 device description when it pairs, so it won't know about the mouse until it
-pairs again. Remove the Pi in the Mint computer's Bluetooth settings, click
-**Forget** next to that computer in this app, then pair again.
+pairs again. Remove the Pi in its Bluetooth settings, click **Forget** next
+to it in this app, then pair again.
 
-The app reconnects to the last computer when it starts. Use **Connect** in the
-list to reconnect by hand. Mint can also connect to the Pi by itself while the
-app is running.
+**The Pi looks idle while you use another computer:** the Pi's desktop
+receives no input then, so anything that reacts to idleness (screensaver,
+auto-lock, display sleep) will kick in. That doesn't interrupt typing on the
+other computer.
 
 ## How it works
 
@@ -61,14 +105,14 @@ app is running.
 |---|---|
 | `btkbd/hid.py` | HID report descriptor (keyboard, consumer keys, mouse), SDP record, evdev→HID key maps |
 | `btkbd/bt.py` | BlueZ D-Bus: `Profile1` (bluetoothd listens on PSM 17/19 and passes the sockets over), pairing `Agent1`, HIDP session protocol, outgoing reconnect |
-| `btkbd/capture.py` | Exclusive `evdev` grab of the local keyboards (and mice) while capturing |
-| `btkbd/app.py` | GTK3 window and controller |
+| `btkbd/capture.py` | `evdev` access to the local keyboards: watched while the Pi is in use (for hotkeys), grabbed exclusively, with mice, while another computer is |
+| `btkbd/app.py` | GTK3 window, one HID session per connected computer, hotkeys and routing |
 
 The app runs as your normal user. That requires membership in the `input`
 group, which you already have.
 
-Capture starts only after all keys and buttons are released, so the Pi's
-desktop never sees a key go down without seeing it come up. If the app
+Each device is grabbed only once none of its keys or buttons are held, so the
+Pi's desktop never sees a key go down without seeing it come up. If the app
 crashes, the kernel releases the grab automatically.
 
 Trackball motion is merged into at most one Bluetooth report every 8 ms

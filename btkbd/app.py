@@ -1,4 +1,6 @@
-"""GTK front end: turns the Pi into a Bluetooth keyboard while the window has focus."""
+"""GTK front end: a Bluetooth KVM switch. The Pi's keyboard (and optionally
+its mouse/trackball) can be switched between the Pi itself and any number of
+paired computers with Ctrl+Alt+<digit>."""
 
 import json
 import logging
@@ -25,13 +27,16 @@ CONFIG_PATH = os.path.join(
 
 CTRL_KEYS = {e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL}
 ALT_KEYS = {e.KEY_LEFTALT, e.KEY_RIGHTALT}
+DIGIT_KEYS = {getattr(e, f"KEY_{d}"): d for d in range(10)}
+SLOTS = [str(n) for n in range(1, 10)]
 
 CSS = b"""
 .capture-panel { background-color: #e0e0e0; border-radius: 10px; }
 .capture-panel.capturing { background-color: #2e7d32; }
 .capture-panel.capturing label { color: #ffffff; }
-.capture-panel.paused { background-color: #f9a825; }
 .capture-panel.waiting { background-color: #90caf9; }
+.osd { background-color: rgba(20, 20, 20, 0.85); }
+.osd label { color: #ffffff; }
 """
 
 
@@ -52,14 +57,21 @@ def save_config(cfg):
 class App:
     def __init__(self):
         self.cfg = load_config()
-        self.session = None
-        self.connecting = False
-        self.paused = False
-        self.down = set()
+        if "slots" not in self.cfg:  # migrate from the single-host version
+            last = self.cfg.pop("last_host", None)
+            self.cfg["slots"] = {"1": last} if last else {}
+            save_config(self.cfg)
+
+        self.sessions = {}          # device path -> HidSession
+        self.connecting = set()     # device paths with an outgoing connect running
+        self.target = None          # None = the Pi; else a device path
+        self.down = set()           # keys/buttons held, as seen through events
         self.chord_armed = False
         self.chord_spoiled = False
         self.prompt_dialog = None
         self.discover_timer = None
+        self.osd = None
+        self.osd_timer = None
 
         self.capture = InputCapture(self.on_local_key, self.on_local_motion,
                                     on_lost=self.on_device_lost)
@@ -103,10 +115,41 @@ class App:
             lambda *a: self.refresh_devices(), dbus_interface=bt.OM_IFACE,
             signal_name="InterfacesRemoved", bus_name=bt.BLUEZ)
 
-        self.refresh_devices()
-        self.refresh_capture_panel()
+        self.capture.watch()
+        self.refresh_all()
         self.refresh_discoverable()
         GLib.timeout_add(1500, self.auto_reconnect)
+
+    # --------------------------------------------------------------- slots
+    @property
+    def slots(self):
+        return self.cfg["slots"]
+
+    def slot_of(self, address):
+        return next((s for s, a in self.slots.items() if a == address), None)
+
+    def assign_slot(self, address, slot):
+        for s in [s for s, a in self.slots.items() if a == address or s == slot]:
+            del self.slots[s]
+        if slot:
+            self.slots[slot] = address
+        save_config(self.cfg)
+
+    def ensure_slot(self, address):
+        if not self.slot_of(address):
+            free = next((s for s in SLOTS if s not in self.slots), None)
+            if free:
+                self.assign_slot(address, free)
+
+    def paired_path(self, address):
+        path = self.bluez.path_for_address(address)
+        if any(d["path"] == path and d["paired"] for d in self.bluez.devices()):
+            return path
+        return None
+
+    def target_name(self, target="current"):
+        target = self.target if target == "current" else target
+        return "Pi" if target is None else self.device_name(target)
 
     # ------------------------------------------------------------------ UI
     def build_ui(self):
@@ -116,10 +159,9 @@ class App:
             Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         self.win = Gtk.Window(title="Bluetooth Keyboard")
-        self.win.set_default_size(620, 520)
+        self.win.set_default_size(680, 560)
         self.win.set_icon_name("input-keyboard")
         self.win.connect("destroy", lambda *_: self.quit())
-        self.win.connect("notify::is-active", lambda *_: self.on_focus_changed())
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
         self.win.add(outer)
@@ -135,35 +177,33 @@ class App:
                 "keyboard service cannot listen for connections. Run "
                 "'sudo ./setup.sh' once (see README).")
 
-        # Capture panel
+        # Target panel
         self.panel = Gtk.EventBox()
         self.panel.get_style_context().add_class("capture-panel")
-        self.panel.connect("button-press-event", self.on_panel_click)
-        pbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=28)
+        pbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=24)
         self.panel_title = Gtk.Label()
         self.panel_sub = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
         self.led_label = Gtk.Label()
-        for w in (self.panel_title, self.panel_sub, self.led_label):
+        self.legend = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        for w in (self.panel_title, self.panel_sub, self.led_label, self.legend):
             pbox.pack_start(w, False, False, 0)
         self.panel.add(pbox)
         outer.pack_start(self.panel, False, False, 0)
 
         self.mouse_check = Gtk.CheckButton(
-            label="Also send the mouse / trackball (press and release Ctrl+Alt to get it back)")
+            label="Also send the mouse / trackball to the other computers")
         self.mouse_check.set_active(self.capture.include_mice)
         self.mouse_check.connect("toggled", self.on_mouse_toggled)
         outer.pack_start(self.mouse_check, False, False, 0)
 
-        # Paired computers
         hdr = Gtk.Label(xalign=0)
-        hdr.set_markup("<b>Paired devices</b>")
+        hdr.set_markup("<b>Computers</b>   <small>(slot = the digit in Ctrl+Alt+digit)</small>")
         outer.pack_start(hdr, False, False, 4)
         self.device_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         sw = Gtk.ScrolledWindow(vexpand=True)
         sw.add(self.device_list)
         outer.pack_start(sw, True, True, 0)
 
-        # Pairing controls
         bar = Gtk.Box(spacing=8)
         self.pair_button = Gtk.Button(label="Pair new computer…")
         self.pair_button.connect("clicked", self.on_pair_clicked)
@@ -187,87 +227,144 @@ class App:
         log.info(text)
         self.status.set_text(text)
 
-    def host_name(self):
-        if not self.session:
-            return None
-        try:
-            p = self.bluez.device_props(self.session.device_path)
-            return str(p.get("Alias", self.session.address))
-        except dbus.DBusException:
-            return self.session.address
+    def refresh_all(self):
+        self.refresh_devices()
+        self.refresh_capture_panel()
+        return False
 
     def refresh_capture_panel(self):
         ctx = self.panel.get_style_context()
-        for c in ("capturing", "paused", "waiting"):
+        for c in ("capturing", "waiting"):
             ctx.remove_class(c)
-        name = self.host_name()
-        if not (self.session and self.session.ready):
-            title = "Not connected"
-            sub = ("Connecting…" if self.connecting else
-                   "Pair a computer, or press Connect next to a paired one.")
-        elif self.capture.active:
-            ctx.add_class("capturing")
-            if self.capture.mice_captured:
-                title = f"Controlling {name}"
-                sub = ("Keyboard and mouse go to the remote computer.\n"
-                       "Press and release Ctrl+Alt to get them back.")
-            else:
-                title = f"Typing on {name}"
-                sub = ("All keyboard input goes to the remote computer.\n"
-                       "Click outside this window, or press and release Ctrl+Alt, to stop.")
-        elif self.paused:
-            ctx.add_class("paused")
-            title = "Paused"
-            sub = f"Click here to resume typing on {name}."
-        elif self.win.is_active():
+        name = self.target_name()
+        session = self.sessions.get(self.target)
+        back = "Ctrl+Alt+0 (or tap Ctrl+Alt) returns to the Pi."
+        if self.target is None:
+            title = "Pi"
+            sub = "The keyboard and mouse work on this Pi."
+        elif not (session and session.ready):
             ctx.add_class("waiting")
-            title = "Release all keys…"
-            sub = "Capture starts as soon as no keys or buttons are held."
+            title = f"→ {name}"
+            sub = (f"Connecting to {name}…" if self.target in self.connecting else
+                   f"{name} is not connected. Press any key to connect.") + "\n" + back
+        elif not self.capture.fully_grabbed:
+            ctx.add_class("waiting")
+            title = f"→ {name}"
+            sub = "Release all keys and buttons…\n" + back
         else:
-            title = f"Connected to {name}"
-            sub = "Click this window to type on it."
+            ctx.add_class("capturing")
+            title = f"→ {name}"
+            what = ("Keyboard and mouse go" if self.capture.mice_captured
+                    else "The keyboard goes")
+            sub = f"{what} to {name}.\n{back}"
         self.panel_title.set_markup(f"<span size='xx-large' weight='bold'>"
                                     f"{GLib.markup_escape_text(title)}</span>")
         self.panel_sub.set_text(sub)
-        if self.session and self.session.ready:
-            leds = self.session.leds
+        if session and session.ready:
+            leds = session.leds
             self.led_label.set_text(
                 "    ".join(f"{'●' if leds & b else '○'} {n}"
                           for n, b in (("Num Lock", 1), ("Caps Lock", 2), ("Scroll Lock", 4))))
         else:
             self.led_label.set_text("")
+        keys = ["Ctrl+Alt+0  Pi"]
+        for slot in SLOTS:
+            addr = self.slots.get(slot)
+            path = addr and self.bluez.path_for_address(addr)
+            if path:
+                keys.append(f"Ctrl+Alt+{slot}  {self.device_name(path)}")
+        self.legend.set_markup(f"<small>{GLib.markup_escape_text('     '.join(keys))}</small>")
 
     def refresh_devices(self):
         for child in self.device_list.get_children():
             self.device_list.remove(child)
+
+        # The Pi itself.
+        box = Gtk.Box(spacing=8, margin=6)
+        lbl = Gtk.Label(xalign=0)
+        lbl.set_markup("<b>This Pi</b>\n<small>slot 0</small>")
+        box.pack_start(lbl, True, True, 0)
+        b = Gtk.Button(label="Use")
+        b.set_sensitive(self.target is not None)
+        b.connect("clicked", lambda _b: self.switch_to(None))
+        box.pack_start(b, False, False, 0)
+        self.device_list.add(box)
+
         devices = [d for d in self.bluez.devices() if d["paired"]]
-        # Computers first.
-        devices.sort(key=lambda d: (not d["icon"].startswith("computer"), d["name"].lower()))
-        if not devices:
-            row = Gtk.Label(label="No paired devices yet.", margin=10)
-            self.device_list.add(row)
+        devices.sort(key=lambda d: (self.slot_of(d["address"]) or "z", d["name"].lower()))
         for d in devices:
+            path = d["path"]
+            session = self.sessions.get(path)
             box = Gtk.Box(spacing=8, margin=6)
-            is_session = self.session and self.session.device_path == d["path"]
+            if session and session.ready:
+                state = "keyboard connected"
+            elif path in self.connecting:
+                state = "connecting…"
+            else:
+                state = "connected" if d["connected"] else "not connected"
+            if path == self.target:
+                state += " · in use"
             name = Gtk.Label(xalign=0)
-            state = "keyboard connected" if is_session and self.session.ready else (
-                "connected" if d["connected"] else "")
             name.set_markup(f"<b>{GLib.markup_escape_text(d['name'])}</b>\n"
                             f"<small>{d['address']}  {state}</small>")
             box.pack_start(name, True, True, 0)
-            if is_session:
-                b = Gtk.Button(label="Disconnect")
-                b.connect("clicked", lambda _b: self.disconnect())
+
+            combo = Gtk.ComboBoxText()
+            combo.append("", "no slot")
+            for s in SLOTS:
+                combo.append(s, f"slot {s}")
+            combo.set_active_id(self.slot_of(d["address"]) or "")
+            combo.connect("changed", self.on_slot_changed, d["address"])
+            box.pack_start(combo, False, False, 0)
+
+            use = Gtk.Button(label="Use")
+            use.set_sensitive(path != self.target)
+            use.connect("clicked", lambda _b, p=path: self.switch_to(p))
+            box.pack_start(use, False, False, 0)
+
+            if session:
+                c = Gtk.Button(label="Disconnect")
+                c.connect("clicked", lambda _b, p=path: self.disconnect(p))
             else:
-                b = Gtk.Button(label="Connect")
-                b.set_sensitive(not self.connecting)
-                b.connect("clicked", lambda _b, d=d: self.connect(d["address"], d["path"]))
-            box.pack_start(b, False, False, 0)
+                c = Gtk.Button(label="Connect")
+                c.set_sensitive(path not in self.connecting)
+                c.connect("clicked", lambda _b, d=d: self.connect(d["address"], d["path"]))
+            box.pack_start(c, False, False, 0)
+
             f = Gtk.Button(label="Forget")
             f.connect("clicked", lambda _b, d=d: self.forget(d))
             box.pack_start(f, False, False, 0)
             self.device_list.add(box)
         self.device_list.show_all()
+        return False
+
+    def on_slot_changed(self, combo, address):
+        self.assign_slot(address, combo.get_active_id() or None)
+        GLib.idle_add(self.refresh_all)  # don't destroy the combo inside its own signal
+
+    def show_osd(self, text):
+        """Briefly show the new target in the middle of the Pi's screen."""
+        if self.osd is None:
+            self.osd = Gtk.Window(type=Gtk.WindowType.POPUP)
+            self.osd.get_style_context().add_class("osd")
+            self.osd_label = Gtk.Label(margin=24)
+            self.osd.add(self.osd_label)
+        self.osd_label.set_markup(f"<span size='xx-large' weight='bold'>"
+                                  f"{GLib.markup_escape_text(text)}</span>")
+        self.osd.resize(1, 1)
+        self.osd.show_all()
+        display = Gdk.Display.get_default()
+        _, px, py = display.get_default_seat().get_pointer().get_position()
+        geo = display.get_monitor_at_point(px, py).get_geometry()
+        w, h = self.osd.get_size()
+        self.osd.move(geo.x + (geo.width - w) // 2, geo.y + (geo.height - h) // 2)
+        if self.osd_timer:
+            GLib.source_remove(self.osd_timer)
+        self.osd_timer = GLib.timeout_add(1200, self._hide_osd)
+
+    def _hide_osd(self):
+        self.osd.hide()
+        self.osd_timer = None
         return False
 
     def refresh_discoverable(self):
@@ -314,6 +411,8 @@ class App:
             return str(path)
 
     def _prompt(self, dialog, on_response):
+        # The local keyboard and mouse are needed to answer the dialog.
+        self.switch_to(None)
         self.cancel_prompt()
         self.prompt_dialog = dialog
 
@@ -382,12 +481,10 @@ class App:
         if iface == bt.DEVICE_IFACE:
             if changed.get("Paired"):
                 self.on_newly_paired(path)
-            if "Connected" in changed and not changed["Connected"] \
-                    and self.session and self.session.device_path == path:
-                self.session.close()
+            if "Connected" in changed and not changed["Connected"] and path in self.sessions:
+                self.sessions[path].close()
             if {"Paired", "Connected", "Alias", "Name"} & set(changed):
-                self.refresh_devices()
-                self.refresh_capture_panel()
+                self.refresh_all()
         elif iface == bt.ADAPTER_IFACE and "Discoverable" in changed:
             self.refresh_discoverable()
 
@@ -407,62 +504,89 @@ class App:
             pass
 
     # ------------------------------------------------------------ sessions
+    def new_session(self, path, address):
+        s = bt.HidSession(path, address, self.on_session_closed,
+                          lambda leds, p=path: self.on_leds(p, leds))
+        self.sessions[path] = s
+        return s
+
     def on_profile_connection(self, kind, device_path, sock):
         try:
             address = str(self.bluez.device_props(device_path)["Address"])
         except (dbus.DBusException, KeyError):
             address = "?"
-        if self.session and (self.session.device_path != device_path or self.session.closed
-                             or (kind == "control" and self.session.ready)):
-            self.session.close()
-        if not self.session:
-            self.session = bt.HidSession(device_path, address,
-                                         self.on_session_closed, self.on_leds)
-        self.session.attach(kind, sock)
-        if self.session.ready:
-            self.on_session_ready()
+        s = self.sessions.get(device_path)
+        if s and (s.closed or (kind == "control" and s.ready)):
+            s.close()  # stale; the host is reconnecting
+            s = None
+        if s is None:
+            s = self.new_session(device_path, address)
+        s.attach(kind, sock)
+        if s.ready:
+            self.on_session_ready(s)
         return False
 
     def connect(self, address, path):
-        if self.session:
-            self.session.close()
-        self.connecting = True
-        self.set_status(f"Connecting to {self.device_name(path)}…")
-        self.refresh_devices()
-        self.refresh_capture_panel()
+        if path in self.connecting:
+            return
+        self.connecting.add(path)
+        name = self.device_name(path)
+        self.set_status(f"Connecting to {name}…")
+        self.refresh_all()
 
         def done(ctrl, intr, err):
-            self.connecting = False
+            self.connecting.discard(path)
             if err:
-                name = self.device_name(path)
                 if getattr(err, "errno", None) == 111:
-                    self.set_status(
-                        f"{name} refused the connection. It only accepts one once it has "
-                        f"connected to this Pi itself: use {name}'s Bluetooth settings to "
-                        "connect the first time (afterwards Connect works from here).")
+                    try:
+                        me = str(self.bluez.adapter_get("Address"))
+                    except dbus.DBusException:
+                        me = "<this Pi's address>"
+                    msg = (f"{name} refused the connection. It only accepts connections "
+                           "started by this Pi if it trusts the Pi. On a Linux computer, "
+                           f"run 'bluetoothctl trust {me}' there once. Until then, connect "
+                           f"from {name}'s Bluetooth settings.")
                 elif getattr(err, "errno", None) in (112, 113, 110) or \
                         isinstance(err, TimeoutError):
-                    self.set_status(f"{name} is not reachable (off, asleep or Bluetooth off).")
+                    msg = f"{name} is not reachable (off, asleep or Bluetooth off)."
                 else:
-                    self.set_status(f"Could not connect to {name}: {err}")
-            elif self.session and self.session.ready:
-                ctrl.close()  # host connected to us meanwhile
-                intr.close()
+                    msg = f"Could not connect to {name}: {err}"
+                if self.target == path:
+                    self.switch_to(None)
+                    msg += " Switched back to the Pi."
+                self.set_status(msg)
             else:
-                self.session = bt.HidSession(path, address, self.on_session_closed,
-                                             self.on_leds)
-                self.session.attach("control", ctrl)
-                self.session.attach("interrupt", intr)
-                self.on_session_ready()
-            self.refresh_devices()
-            self.refresh_capture_panel()
+                s = self.sessions.get(path)
+                if s and s.ready:
+                    ctrl.close()  # the host connected to us meanwhile
+                    intr.close()
+                else:
+                    if s:
+                        s.close()
+                    s = self.new_session(path, address)
+                    s.attach("control", ctrl)
+                    s.attach("interrupt", intr)
+                    self.on_session_ready(s)
+            self.refresh_all()
             return False
 
         bt.connect_to_host(address, done)
 
-    def disconnect(self):
-        if self.session:
-            self.session.close()
+    def wake(self, path):
+        """Connect to a target whose link is down, like a keyboard waking up."""
+        if path in self.connecting or (path in self.sessions and self.sessions[path].ready):
+            return
+        try:
+            address = str(self.bluez.device_props(path)["Address"])
+        except (dbus.DBusException, KeyError):
+            return
+        self.connect(address, path)
+
+    def disconnect(self, path):
+        if self.target == path:
+            self.switch_to(None)
+        if path in self.sessions:
+            self.sessions[path].close()
 
     def forget(self, d):
         dlg = Gtk.MessageDialog(transient_for=self.win, modal=True,
@@ -474,113 +598,151 @@ class App:
         dlg.destroy()
         if resp != Gtk.ResponseType.YES:
             return
-        if self.session and self.session.device_path == d["path"]:
-            self.session.close()
+        self.disconnect(d["path"])
         try:
             self.bluez.remove_device(d["path"])
         except dbus.DBusException as ex:
             self.set_status(f"Could not remove device: {ex.get_dbus_message()}")
-        if self.cfg.get("last_host") == d["address"]:
-            self.cfg.pop("last_host")
-            save_config(self.cfg)
+        self.assign_slot(d["address"], None)
+        self.refresh_all()
 
-    def on_session_ready(self):
-        name = self.host_name()
-        self.set_status(f"Keyboard connected to {name}.")
-        self.cfg["last_host"] = self.session.address
-        save_config(self.cfg)
-        self.paused = False
-        self.refresh_devices()
-        self.update_capture()
+    def on_session_ready(self, s):
+        self.ensure_slot(s.address)
+        name = self.device_name(s.device_path)
+        slot = self.slot_of(s.address)
+        self.set_status(f"Keyboard connected to {name}"
+                        + (f" (Ctrl+Alt+{slot})." if slot else "."))
+        if s.device_path == self.target:
+            self.capture.set_leds(s.leds)
+        self.refresh_all()
 
-    def on_session_closed(self, session):
-        if session is self.session:
-            self.session = None
-            self.set_status("Keyboard disconnected.")
-            self.update_capture()
-            self.refresh_devices()
+    def on_session_closed(self, s):
+        if self.sessions.get(s.device_path) is not s:
+            return
+        del self.sessions[s.device_path]
+        name = self.device_name(s.device_path)
+        if s.device_path == self.target:
+            self.capture.set_leds(0)
+            self.set_status(f"{name} disconnected. Press any key to reconnect, "
+                            "or Ctrl+Alt+0 to return to the Pi.")
+        else:
+            self.set_status(f"{name} disconnected.")
+        self.refresh_all()
 
-    def on_leds(self, leds):
-        self.capture.set_leds(leds)
-        self.refresh_capture_panel()
+    def on_leds(self, path, leds):
+        if path == self.target:
+            self.capture.set_leds(leds)
+            self.refresh_capture_panel()
 
     def auto_reconnect(self):
-        addr = self.cfg.get("last_host")
-        if addr and not self.session and not self.connecting:
-            path = self.bluez.path_for_address(addr)
-            if any(d["path"] == path and d["paired"] for d in self.bluez.devices()):
-                self.connect(addr, path)
+        for address in self.slots.values():
+            path = self.paired_path(address)
+            if path and path not in self.sessions:
+                self.connect(address, path)
         return False
 
-    # ------------------------------------------------------------- capture
-    def on_device_lost(self, all_gone):
+    # ----------------------------------------------------------- switching
+    def switch_to(self, target):
+        if target == self.target:
+            if target is not None:
+                self.wake(target)
+            return
+        old = self.sessions.get(self.target)
+        if old:
+            old.release_all()
+        self.target = target
+        log.info("switched to %s", self.target_name())
+        if target is None:
+            self.capture.set_exclusive(False)
+        else:
+            self.capture.set_exclusive(True, on_done=self.refresh_capture_panel)
+            s = self.sessions.get(target)
+            self.capture.set_leds(s.leds if s else 0)
+            self.wake(target)
+        self.show_osd(f"→ {self.target_name()}")
+        self.refresh_all()
+
+    def hotkey(self, digit):
+        if digit == 0:
+            self.switch_to(None)
+            return
+        address = self.slots.get(str(digit))
+        path = address and self.paired_path(address)
+        if path:
+            self.switch_to(path)
+        else:
+            self.show_osd(f"Slot {digit} is empty")
+            self.set_status(f"No computer is assigned to Ctrl+Alt+{digit}.")
+
+    # ------------------------------------------------------------- input
+    def on_device_lost(self):
         # Key-ups from a vanished device will never arrive: release everything.
         self.down.clear()
         self.chord_armed = self.chord_spoiled = False
-        if self.session:
-            self.session.release_all()
-        if all_gone:
-            self.update_capture()
-
-    def on_mouse_toggled(self, check):
-        self.capture.include_mice = check.get_active()
-        self.cfg["mouse"] = self.capture.include_mice
-        save_config(self.cfg)
-        # Re-grab (or restart a pending grab) with the new device set.
-        self.capture.stop()
-        self.down.clear()
-        if self.session:
-            self.session.release_all()
-        self.update_capture()
-
-    def on_local_motion(self, dx, dy, wheel, hwheel):
-        if self.session:
-            self.session.mouse_motion(dx, dy, wheel, hwheel)
-
-    def on_focus_changed(self):
-        log.debug("window %s", "focused" if self.win.is_active() else "unfocused")
-        if not self.win.is_active():
-            self.paused = False  # re-focusing the window resumes capture
-        self.update_capture()
-
-    def on_panel_click(self, *_):
-        if self.paused:
-            log.info("resuming capture")
-            self.paused = False
-            self.update_capture()
-
-    def update_capture(self):
-        want = (self.win.is_active() and not self.paused
-                and self.session is not None and self.session.ready)
-        if want and not self.capture.active:
-            self.down.clear()
-            self.chord_armed = self.chord_spoiled = False
-            if self.session:
-                self.capture.set_leds(self.session.leds)
-            self.capture.start(on_started=self.refresh_capture_panel)
-        elif not want:
-            self.capture.stop()
-            self.down.clear()
-            if self.session:
-                self.session.release_all()
+        s = self.sessions.get(self.target)
+        if s:
+            s.release_all()
         self.refresh_capture_panel()
 
-    def on_local_key(self, code, pressed):
+    def on_mouse_toggled(self, check):
+        self.cfg["mouse"] = check.get_active()
+        save_config(self.cfg)
+        s = self.sessions.get(self.target)
+        if s:
+            s.release_all()
+        self.capture.set_include_mice(check.get_active())
+        self.refresh_capture_panel()
+
+    def forward(self, send):
+        """Run send(session) for the current remote target, connecting first
+        if its link is down (the input that woke it is dropped)."""
+        if self.target is None:
+            return
+        s = self.sessions.get(self.target)
+        if s and s.ready:
+            send(s)
+        else:
+            self.wake(self.target)
+
+    def on_local_motion(self, dx, dy, wheel, hwheel):
+        self.forward(lambda s: s.mouse_motion(dx, dy, wheel, hwheel))
+
+    def on_local_key(self, code, pressed, grabbed):
+        """Every key event from every keyboard arrives here, grabbed or not:
+        hotkeys work whichever computer is in use. Only grabbed events are
+        forwarded; ungrabbed ones were already delivered to the Pi's desktop.
+
+        The hotkey digit's press is never forwarded. Its release is: the host
+        never saw the press, so the release does nothing there, and there is
+        no "swallow the next release" state that could go stale."""
         if pressed:
+            # Self-heal: forget keys the kernel no longer reports as held, in
+            # case a release event was ever missed.
+            self.down &= self.capture.held_keys() | {code}
+            ctrl_alt = bool(self.down & CTRL_KEYS) and bool(self.down & ALT_KEYS)
+            only_ctrl_alt = not (self.down - CTRL_KEYS - ALT_KEYS)
             self.down.add(code)
+            if code in DIGIT_KEYS and ctrl_alt and only_ctrl_alt:
+                self.chord_spoiled = True
+                self.hotkey(DIGIT_KEYS[code])
+                return
             if code not in CTRL_KEYS | ALT_KEYS:
                 self.chord_spoiled = True
             elif self.down & CTRL_KEYS and self.down & ALT_KEYS:
                 self.chord_armed = True
         else:
             self.down.discard(code)
-        if self.session:
-            self.session.key_event(code, pressed)
+        if grabbed:
+            if pressed:
+                self.forward(lambda s: s.key_event(code, True))
+            else:  # never wake a host just to tell it about a release
+                s = self.sessions.get(self.target)
+                if s and s.ready:
+                    s.key_event(code, False)
         if not self.down:
-            if self.chord_armed and not self.chord_spoiled:
-                log.info("Ctrl+Alt pressed: pausing capture")
-                self.paused = True
-                self.update_capture()
+            if self.chord_armed and not self.chord_spoiled and self.target is not None:
+                log.info("Ctrl+Alt tapped: back to the Pi")
+                self.switch_to(None)
             self.chord_armed = self.chord_spoiled = False
 
     # ---------------------------------------------------------------- exit
@@ -588,10 +750,10 @@ class App:
         if getattr(self, "_quitting", False):
             return
         self._quitting = True
-        self.capture.stop()
-        if self.session:
-            self.session.release_all()
-            self.session.close()
+        self.capture.close()
+        for s in list(self.sessions.values()):
+            s.release_all()
+            s.close()
         try:
             if self.bluez.adapter_get("Discoverable"):
                 self.bluez.adapter_set("Discoverable", dbus.Boolean(False))
@@ -614,6 +776,8 @@ def main():
         dlg.format_secondary_text(str(ex))
         dlg.run()
         return 1
+    if "--minimized" in sys.argv:
+        app.win.iconify()
     for sig in (signal.SIGINT, signal.SIGTERM):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: app.quit() or False)
     Gtk.main()

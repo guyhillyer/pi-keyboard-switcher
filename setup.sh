@@ -8,8 +8,9 @@
 #  1. bluetoothd is started with its classic 'input' plugin disabled (-P input),
 #     so this app can serve the HID PSMs 17/19. (The Pi can then no longer use
 #     *classic* Bluetooth keyboards/mice itself; BLE ones still work.)
-#  2. /etc/bluetooth/main.conf gets "Class = 0x000540" so other computers see
-#     the Pi as a keyboard.
+#  2. /etc/bluetooth/main.conf gets "Class = 0x0005C0" so other computers see
+#     the Pi as a keyboard with a pointing device. Safe to re-run: an older
+#     class line written by this script is updated in place.
 #  3. A "Bluetooth Keyboard" entry is added to the desktop menu.
 set -euo pipefail
 
@@ -23,6 +24,7 @@ DROPIN_DIR=/etc/systemd/system/bluetooth.service.d
 DROPIN="$DROPIN_DIR/btkbd.conf"
 MAINCONF=/etc/bluetooth/main.conf
 MARK="# added by btkbd setup.sh"
+CLASS=0x0005C0   # peripheral: keyboard + pointing device
 TARGET_USER="${SUDO_USER:-}"
 if [ -n "$TARGET_USER" ]; then
     USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
@@ -51,9 +53,11 @@ ExecStart=
 ExecStart=$BLUETOOTHD -P input
 EOF
 
-if ! grep -q "$MARK" "$MAINCONF"; then
+if grep -q "$MARK" "$MAINCONF"; then
+    sed -i "/$MARK/{n;s/^Class = .*/Class = $CLASS/}" "$MAINCONF"
+else
     cp -n "$MAINCONF" "$MAINCONF.btkbd-backup" || true
-    sed -i "/^\[General\]/a $MARK\nClass = 0x000540" "$MAINCONF"
+    sed -i "/^\[General\]/a $MARK\nClass = $CLASS" "$MAINCONF"
 fi
 
 if [ -n "${DESKTOP:-}" ]; then
