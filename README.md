@@ -6,6 +6,16 @@ several paired computers or tablets, all connected at the same time. Each
 remote computer sees an ordinary Bluetooth keyboard with a built-in pointing
 device, so it needs no special software.
 
+## Requirements
+
+A Raspberry Pi with Bluetooth running Raspberry Pi OS (tested on a Pi 500+
+with Debian 13 "trixie", BlueZ 5.82 and an X11 desktop). The Python
+libraries come preinstalled on Raspberry Pi OS; elsewhere install them with:
+
+```sh
+sudo apt install python3-dbus python3-evdev python3-gi gir1.2-gtk-3.0
+```
+
 ## One-time setup
 
 ```sh
@@ -109,7 +119,12 @@ other computer.
 | `btkbd/app.py` | GTK3 window, one HID session per connected computer, hotkeys and routing |
 
 The app runs as your normal user. That requires membership in the `input`
-group, which you already have.
+group, so it can read the keyboards. If `groups` doesn't list `input`, add
+yourself and then log out and back in:
+
+```sh
+sudo usermod -aG input $USER
+```
 
 Each device is grabbed only once none of its keys or buttons are held, so the
 Pi's desktop never sees a key go down without seeing it come up. If the app
@@ -118,3 +133,7 @@ crashes, the kernel releases the grab automatically.
 Trackball motion is merged into at most one Bluetooth report every 8 ms
 (125 per second). The trackball itself reports up to 1000 times a second,
 which would flood the link.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
