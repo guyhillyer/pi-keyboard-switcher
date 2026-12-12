@@ -1,8 +1,9 @@
-# Pi Bluetooth Keyboard
+# pi-keyboard-switcher
 
-Turns the Raspberry Pi 500+ into a Bluetooth KVM switch. Its keyboard, and
-optionally its trackball or mouse, can be switched between the Pi itself and
-several paired computers or tablets, all connected at the same time. Each
+Use a Raspberry Pi's keyboard with several computers. The Pi becomes a
+Bluetooth keyboard that can switch between the Pi itself and several paired
+computers or tablets, all connected at the same time. The trackball or mouse
+comes along for the ride. Think of a KVM switch without the video. Each
 remote computer sees an ordinary Bluetooth keyboard with a built-in pointing
 device, so it needs no special software.
 

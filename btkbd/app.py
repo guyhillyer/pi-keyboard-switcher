@@ -1,4 +1,4 @@
-"""GTK front end: a Bluetooth KVM switch. The Pi's keyboard (and optionally
+"""GTK front end: a Bluetooth keyboard switcher. The Pi's keyboard (and optionally
 its mouse/trackball) can be switched between the Pi itself and any number of
 paired computers with Ctrl+Alt+<digit>."""
 
