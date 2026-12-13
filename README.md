@@ -135,6 +135,21 @@ Trackball motion is merged into at most one Bluetooth report every 8 ms
 (125 per second). The trackball itself reports up to 1000 times a second,
 which would flood the link.
 
+## Related projects
+
+Two other projects make a Raspberry Pi into a Bluetooth keyboard and mouse
+switch. Both turn the Pi into a dedicated box between a USB keyboard and the
+other computers, run as root, and are managed headlessly. This project is
+for a Pi you also use as a computer: the Pi is one of the targets, its own
+desktop keeps working, and nothing runs as root.
+
+* [nutki/bt-keyboard-switcher](https://github.com/nutki/bt-keyboard-switcher):
+  a compact script with multiple hosts, hotkeys and mouse support. Tested on
+  Pi OS 10 with iOS, Android, Windows 10 and Ubuntu.
+* [BLeeEZ/rpi-kvm](https://github.com/BLeeEZ/rpi-kvm): a service with a web
+  interface for hosts and hotkeys, an optional status LCD, and a clipboard
+  page.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
