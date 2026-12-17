@@ -17,7 +17,7 @@ import dbus  # noqa: E402
 from dbus.mainloop.glib import DBusGMainLoop  # noqa: E402
 from evdev import ecodes as e  # noqa: E402
 
-from . import bt  # noqa: E402
+from . import bt, tv  # noqa: E402
 from .capture import InputCapture  # noqa: E402
 
 log = logging.getLogger("btkbd")
@@ -73,6 +73,9 @@ class App:
         self.osd = None
         self.osd_timer = None
 
+        self.cfg.setdefault("tv", {"host": "", "inputs": {}})
+        self.tv = tv.TvControl(self.on_tv_changed)
+
         self.capture = InputCapture(self.on_local_key, self.on_local_motion,
                                     on_lost=self.on_device_lost)
         self.capture.include_mice = bool(self.cfg.get("mouse", True))
@@ -116,6 +119,7 @@ class App:
             signal_name="InterfacesRemoved", bus_name=bt.BLUEZ)
 
         self.capture.watch()
+        self.tv.configure(self.cfg["tv"].get("host"))
         self.refresh_all()
         self.refresh_discoverable()
         GLib.timeout_add(1500, self.auto_reconnect)
@@ -151,6 +155,88 @@ class App:
         target = self.target if target == "current" else target
         return "Pi" if target is None else self.device_name(target)
 
+    def address_of(self, path):
+        s = self.sessions.get(path)
+        if s:
+            return s.address
+        try:
+            return str(self.bluez.device_props(path)["Address"])
+        except (dbus.DBusException, KeyError):
+            return None
+
+    # ------------------------------------------------------------------ TV
+    # cfg["tv"] = {"host": "192.168.x.y", "inputs": {"pi": "HDMI_1", "<bt addr>": "HDMI_2"}}
+    def tv_key(self, target):
+        return "pi" if target is None else self.address_of(target)
+
+    def switch_tv(self):
+        tvcfg = self.cfg.get("tv") or {}
+        if not tvcfg.get("host"):
+            return
+        input_id = tvcfg.get("inputs", {}).get(self.tv_key(self.target))
+        if input_id:
+            self.tv.switch(input_id)
+
+    def on_tv_host_set(self, *_):
+        host = self.tv_entry.get_text().strip()
+        if host != self.cfg["tv"].get("host", ""):
+            self.cfg["tv"]["host"] = host
+            save_config(self.cfg)
+            self.tv.configure(host)
+            self.refresh_devices()
+        return False
+
+    def on_tv_input_changed(self, combo, key):
+        input_id = combo.get_active_id() or None
+        inputs = self.cfg["tv"]["inputs"]
+        if input_id:
+            inputs[key] = input_id
+        else:
+            inputs.pop(key, None)
+        save_config(self.cfg)
+
+    def on_tv_changed(self):
+        t = self.tv
+        if not tv.AVAILABLE:
+            text = ("TV switching needs bscpylgtv. Install it into .venv "
+                    "(see README) and restart.")
+        elif t.status == "off":
+            text = "Enter the TV's network address to switch its input along with the keyboard."
+        elif t.status == "connected":
+            text = "Connected."
+        elif t.status in ("connecting",):
+            text = "Connecting…"
+        else:
+            text = t.message
+        self.tv_status.set_text(text)
+        self.tv_retry.set_visible(t.status == "error")
+        if t.status == "connected" and t.inputs != getattr(self, "_shown_inputs", None):
+            self._shown_inputs = list(t.inputs)
+            self.refresh_devices()
+
+    def tv_combo(self, key):
+        """The per-computer "which TV input" chooser, or None if no TV is set up."""
+        if not (tv.AVAILABLE and self.cfg["tv"].get("host")):
+            return None
+        combo = Gtk.ComboBoxText(tooltip_text="TV input to show when this computer is in use")
+        combo.append("", "TV: no change")
+        known = set()
+        for i in self.tv.inputs:
+            label = i["id"].replace("_", " ")
+            extra = [x for x in (i["label"], i.get("source")) if x and x != label]
+            if not i["connected"]:
+                extra.append("nothing plugged in")
+            if extra:
+                label += f" ({', '.join(extra)})"
+            combo.append(i["id"], f"TV: {label}")
+            known.add(i["id"])
+        current = self.cfg["tv"]["inputs"].get(key)
+        if current and current not in known:  # TV not reachable yet: keep the setting
+            combo.append(current, f"TV: {current.replace('_', ' ')}")
+        combo.set_active_id(current or "")
+        combo.connect("changed", self.on_tv_input_changed, key)
+        return combo
+
     # ------------------------------------------------------------------ UI
     def build_ui(self):
         provider = Gtk.CssProvider()
@@ -159,7 +245,7 @@ class App:
             Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         self.win = Gtk.Window(title="Bluetooth Keyboard")
-        self.win.set_default_size(680, 560)
+        self.win.set_default_size(820, 600)
         self.win.set_icon_name("input-keyboard")
         self.win.connect("destroy", lambda *_: self.quit())
 
@@ -196,6 +282,23 @@ class App:
         self.mouse_check.connect("toggled", self.on_mouse_toggled)
         outer.pack_start(self.mouse_check, False, False, 0)
 
+        tvbox = Gtk.Box(spacing=8)
+        tvbox.pack_start(Gtk.Label(label="LG TV address:"), False, False, 0)
+        self.tv_entry = Gtk.Entry(placeholder_text="none", width_chars=16,
+                                  text=self.cfg["tv"].get("host", ""),
+                                  sensitive=tv.AVAILABLE)
+        self.tv_entry.connect("activate", self.on_tv_host_set)
+        self.tv_entry.connect("focus-out-event", self.on_tv_host_set)
+        tvbox.pack_start(self.tv_entry, False, False, 0)
+        self.tv_retry = Gtk.Button(label="Retry")
+        self.tv_retry.connect("clicked", lambda _b: self.tv.refresh())
+        self.tv_retry.set_no_show_all(True)
+        tvbox.pack_start(self.tv_retry, False, False, 0)
+        self.tv_status = Gtk.Label(xalign=0, wrap=True)
+        self.tv_status.get_style_context().add_class("dim-label")
+        tvbox.pack_start(self.tv_status, True, True, 0)
+        outer.pack_start(tvbox, False, False, 0)
+
         hdr = Gtk.Label(xalign=0)
         hdr.set_markup("<b>Computers</b>   <small>(slot = the digit in Ctrl+Alt+digit)</small>")
         outer.pack_start(hdr, False, False, 4)
@@ -217,6 +320,7 @@ class App:
         outer.pack_start(self.status, False, False, 0)
 
         self.win.show_all()
+        self.on_tv_changed()
 
     def show_error(self, text):
         self.warning_label.set_text(text)
@@ -284,6 +388,9 @@ class App:
         lbl = Gtk.Label(xalign=0)
         lbl.set_markup("<b>This Pi</b>\n<small>slot 0</small>")
         box.pack_start(lbl, True, True, 0)
+        tvc = self.tv_combo("pi")
+        if tvc:
+            box.pack_start(tvc, False, False, 0)
         b = Gtk.Button(label="Use")
         b.set_sensitive(self.target is not None)
         b.connect("clicked", lambda _b: self.switch_to(None))
@@ -316,6 +423,10 @@ class App:
             combo.set_active_id(self.slot_of(d["address"]) or "")
             combo.connect("changed", self.on_slot_changed, d["address"])
             box.pack_start(combo, False, False, 0)
+
+            tvc = self.tv_combo(d["address"])
+            if tvc:
+                box.pack_start(tvc, False, False, 0)
 
             use = Gtk.Button(label="Use")
             use.set_sensitive(path != self.target)
@@ -646,6 +757,7 @@ class App:
         if target == self.target:
             if target is not None:
                 self.wake(target)
+            self.switch_tv()  # re-sync, e.g. after the TV remote was used
             return
         old = self.sessions.get(self.target)
         if old:
@@ -659,6 +771,7 @@ class App:
             s = self.sessions.get(target)
             self.capture.set_leds(s.leds if s else 0)
             self.wake(target)
+        self.switch_tv()
         self.show_osd(f"→ {self.target_name()}")
         self.refresh_all()
 

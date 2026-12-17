@@ -3,9 +3,10 @@
 Use a Raspberry Pi's keyboard with several computers. The Pi becomes a
 Bluetooth keyboard that can switch between the Pi itself and several paired
 computers or tablets, all connected at the same time. The trackball or mouse
-comes along for the ride. Think of a KVM switch without the video. Each
-remote computer sees an ordinary Bluetooth keyboard with a built-in pointing
-device, so it needs no special software.
+comes along for the ride. Think of a KVM switch without the video, unless
+the screen is an LG webOS TV: then the app switches the TV's input as well.
+Each remote computer sees an ordinary Bluetooth keyboard with a built-in
+pointing device, so it needs no special software.
 
 ## Requirements
 
@@ -16,6 +17,18 @@ libraries come preinstalled on Raspberry Pi OS; elsewhere install them with:
 ```sh
 sudo apt install python3-dbus python3-evdev python3-gi gir1.2-gtk-3.0
 ```
+
+Switching an LG TV's input is optional and needs
+[bscpylgtv](https://github.com/chros73/bscpylgtv), which isn't packaged for
+apt. Install it into a virtualenv in this directory. The `--system-site-packages`
+flag keeps the system's GTK, D-Bus and evdev bindings visible:
+
+```sh
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install bscpylgtv
+```
+
+`./bt-keyboard` uses `.venv` automatically when it exists.
 
 ## One-time setup
 
@@ -105,6 +118,31 @@ device description when it pairs, so it won't know about the mouse until it
 pairs again. Remove the Pi in its Bluetooth settings, click **Forget** next
 to it in this app, then pair again.
 
+### Switching the TV's input
+
+If the computers share an LG webOS TV as their screen (tested on a 2021
+LG 43UP8000, webOS 6), the app can switch the TV to the right input on each
+switch.
+
+1. Enter the TV's IP address under **LG TV address** and press Enter. The TV
+   must be on.
+2. The first time, the TV asks whether to allow the connection. Accept it with
+   the TV's remote. The TV's key is stored in `~/.config/btkbd/lgtv.sqlite`,
+   so the TV asks only once.
+3. Choose a **TV** input for each row in the list, including **This Pi**.
+   Each input is listed with its label on the TV and the maker of the
+   graphics chip feeding it (Broadcom is the Pi), to help tell them apart.
+
+The input changes along with the keyboard. The TV takes a couple of seconds
+to show the new picture. Pressing the hotkey of the computer already in use
+switches the TV again, which is handy after using the TV's remote. Rows set
+to **TV: no change** leave the TV alone. If the TV is off or unreachable, the
+keyboard switches anyway and the window shows the TV error.
+
+The TV has to allow network control. On webOS this is normally on; if the
+connection is refused, look for **LG Connect Apps** or **Mobile TV On** in
+the TV's network settings.
+
 **The Pi looks idle while you use another computer:** the Pi's desktop
 receives no input then, so anything that reacts to idleness (screensaver,
 auto-lock, display sleep) will kick in. That doesn't interrupt typing on the
@@ -118,6 +156,7 @@ other computer.
 | `btkbd/bt.py` | BlueZ D-Bus: `Profile1` (bluetoothd listens on PSM 17/19 and passes the sockets over), pairing `Agent1`, HIDP session protocol, outgoing reconnect |
 | `btkbd/capture.py` | `evdev` access to the local keyboards: watched while the Pi is in use (for hotkeys), grabbed exclusively, with mice, while another computer is |
 | `btkbd/app.py` | GTK3 window, one HID session per connected computer, hotkeys and routing |
+| `btkbd/tv.py` | Optional LG TV input switching: bscpylgtv on its own asyncio thread, one connection kept open |
 
 The app runs as your normal user. That requires membership in the `input`
 group, so it can read the keyboards. If `groups` doesn't list `input`, add
