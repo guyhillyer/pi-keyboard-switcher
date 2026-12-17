@@ -139,6 +139,22 @@ switches the TV again, which is handy after using the TV's remote. Rows set
 to **TV: no change** leave the TV alone. If the TV is off or unreachable, the
 keyboard switches anyway and the window shows the TV error.
 
+**Waking the TV:** with **Wake it on key press** ticked, pressing a key or
+moving the trackball while the TV is in standby turns it on. That happens,
+for example, after the computer in use blanks its screen and the TV gives up
+waiting for a signal. The app then selects the input of the computer in use,
+because the TV wakes on whatever input it showed last. The same key press
+wakes the computer's own screen. The TV is off the network in standby, so
+the wake goes over HDMI-CEC from the Pi. This needs:
+
+* the Pi's HDMI cable to the TV (any TV input);
+* `cec-ctl`, part of `v4l-utils` (preinstalled on Raspberry Pi OS);
+* membership of the `video` group (the default user has it);
+* LG's CEC feature, **SimpLink** (**HDMI-CEC**), turned on in the TV's
+  settings.
+
+A TV that is already on is never sent the wake.
+
 The TV has to allow network control. On webOS this is normally on; if the
 connection is refused, look for **LG Connect Apps** or **Mobile TV On** in
 the TV's network settings.
@@ -156,7 +172,7 @@ other computer.
 | `btkbd/bt.py` | BlueZ D-Bus: `Profile1` (bluetoothd listens on PSM 17/19 and passes the sockets over), pairing `Agent1`, HIDP session protocol, outgoing reconnect |
 | `btkbd/capture.py` | `evdev` access to the local keyboards: watched while the Pi is in use (for hotkeys), grabbed exclusively, with mice, while another computer is |
 | `btkbd/app.py` | GTK3 window, one HID session per connected computer, hotkeys and routing |
-| `btkbd/tv.py` | Optional LG TV input switching: bscpylgtv on its own asyncio thread, one connection kept open |
+| `btkbd/tv.py` | Optional LG TV input switching: bscpylgtv on its own asyncio thread, one connection kept open; wake from standby over HDMI-CEC (`cec-ctl`) |
 
 The app runs as your normal user. That requires membership in the `input`
 group, so it can read the keyboards. If `groups` doesn't list `input`, add

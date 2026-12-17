@@ -74,6 +74,7 @@ class App:
         self.osd_timer = None
 
         self.cfg.setdefault("tv", {"host": "", "inputs": {}})
+        self.cfg["tv"].setdefault("wake", True)
         self.tv = tv.TvControl(self.on_tv_changed)
 
         self.capture = InputCapture(self.on_local_key, self.on_local_motion,
@@ -165,17 +166,33 @@ class App:
             return None
 
     # ------------------------------------------------------------------ TV
-    # cfg["tv"] = {"host": "192.168.x.y", "inputs": {"pi": "HDMI_1", "<bt addr>": "HDMI_2"}}
+    # cfg["tv"] = {"host": "192.168.x.y", "wake": true,
+    #             "inputs": {"pi": "HDMI_1", "<bt addr>": "HDMI_2"}}
     def tv_key(self, target):
         return "pi" if target is None else self.address_of(target)
 
-    def switch_tv(self):
+    def tv_input(self):
+        """The TV input for the computer in use, or None (no TV, or "no change")."""
         tvcfg = self.cfg.get("tv") or {}
         if not tvcfg.get("host"):
-            return
-        input_id = tvcfg.get("inputs", {}).get(self.tv_key(self.target))
+            return None
+        return tvcfg.get("inputs", {}).get(self.tv_key(self.target))
+
+    def switch_tv(self):
+        input_id = self.tv_input()
         if input_id:
             self.tv.switch(input_id)
+        self.tv_activity()
+
+    def tv_activity(self):
+        """Keyboard/mouse activity: wake the TV if it is in standby."""
+        tvcfg = self.cfg.get("tv") or {}
+        if tvcfg.get("host") and tvcfg.get("wake", True):
+            self.tv.nudge(self.tv_input())
+
+    def on_tv_wake_toggled(self, check):
+        self.cfg["tv"]["wake"] = check.get_active()
+        save_config(self.cfg)
 
     def on_tv_host_set(self, *_):
         host = self.tv_entry.get_text().strip()
@@ -294,6 +311,13 @@ class App:
         self.tv_retry.connect("clicked", lambda _b: self.tv.refresh())
         self.tv_retry.set_no_show_all(True)
         tvbox.pack_start(self.tv_retry, False, False, 0)
+        self.tv_wake = Gtk.CheckButton(
+            label="Wake it on key press", active=self.cfg["tv"]["wake"],
+            sensitive=tv.AVAILABLE,
+            tooltip_text="If the TV is in standby, turn it on (over HDMI-CEC) when "
+                         "a key is pressed or the mouse moves")
+        self.tv_wake.connect("toggled", self.on_tv_wake_toggled)
+        tvbox.pack_start(self.tv_wake, False, False, 0)
         self.tv_status = Gtk.Label(xalign=0, wrap=True)
         self.tv_status.get_style_context().add_class("dim-label")
         tvbox.pack_start(self.tv_status, True, True, 0)
@@ -818,6 +842,7 @@ class App:
             self.wake(self.target)
 
     def on_local_motion(self, dx, dy, wheel, hwheel):
+        self.tv_activity()
         self.forward(lambda s: s.mouse_motion(dx, dy, wheel, hwheel))
 
     def on_local_key(self, code, pressed, grabbed):
@@ -829,6 +854,7 @@ class App:
         never saw the press, so the release does nothing there, and there is
         no "swallow the next release" state that could go stale."""
         if pressed:
+            self.tv_activity()
             # Self-heal: forget keys the kernel no longer reports as held, in
             # case a release event was ever missed.
             self.down &= self.capture.held_keys() | {code}
