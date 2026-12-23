@@ -11,11 +11,12 @@ pointing device, so it needs no special software.
 ## Requirements
 
 A Raspberry Pi with Bluetooth running Raspberry Pi OS (tested on a Pi 500+
-with Debian 13 "trixie", BlueZ 5.82 and an X11 desktop). The Python
-libraries come preinstalled on Raspberry Pi OS; elsewhere install them with:
+with Debian 13 "trixie", BlueZ 5.82 and an X11 desktop). Most of the
+libraries come preinstalled on Raspberry Pi OS; this installs any that are
+missing:
 
 ```sh
-sudo apt install python3-dbus python3-evdev python3-gi gir1.2-gtk-3.0
+sudo apt install python3-dbus python3-evdev python3-gi gir1.2-gtk-3.0 gir1.2-keybinder-3.0
 ```
 
 Switching an LG TV's input is optional and needs
@@ -93,8 +94,12 @@ with the slot selector in the list.
 | **Ctrl+Alt+1** … **Ctrl+Alt+9** | Send the keyboard (and mouse) to that slot's computer |
 | **Ctrl+Alt+0**, or tap **Ctrl+Alt** alone | Back to the Pi |
 
-The digit is never sent to any computer. Shortcuts that merely *contain*
-Ctrl+Alt, such as Ctrl+Alt+T, still reach the computer in use. A label in
+The digit is never sent to any computer, and on the Pi's own (X11) desktop
+the app claims Ctrl+Alt+0–9 so they don't reach the focused window either.
+That needs `gir1.2-keybinder-3.0` (see Requirements); without it, they
+also reach the Pi's focused window, where bash shows `(arg: 0)`. Shortcuts
+that merely *contain* Ctrl+Alt, such as Ctrl+Alt+T, still reach the computer
+in use. A label in
 the middle of the Pi's screen confirms each switch. The **Use** buttons in the
 list do the same.
 

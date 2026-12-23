@@ -12,6 +12,11 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+try:
+    gi.require_version("Keybinder", "3.0")
+    from gi.repository import Keybinder  # noqa: E402
+except (ValueError, ImportError):
+    Keybinder = None
 
 import dbus  # noqa: E402
 from dbus.mainloop.glib import DBusGMainLoop  # noqa: E402
@@ -120,10 +125,26 @@ class App:
             signal_name="InterfacesRemoved", bus_name=bt.BLUEZ)
 
         self.capture.watch()
+        self.claim_hotkeys_from_x()
         self.tv.configure(self.cfg["tv"].get("host"))
         self.refresh_all()
         self.refresh_discoverable()
         GLib.timeout_add(1500, self.auto_reconnect)
+
+    def claim_hotkeys_from_x(self):
+        """While the Pi is in use the keyboards aren't grabbed, so Ctrl+Alt+digit
+        would also reach the focused window (bash shows "(arg: 0)"). Claim
+        those combinations from the X server so it keeps them to itself; the
+        switch itself is still done by the evdev watch in on_local_key()."""
+        if Keybinder is None:
+            log.info("Keybinder (gir1.2-keybinder-3.0) not available: Ctrl+Alt+digit "
+                     "will also reach the Pi's focused window")
+            return
+        Keybinder.init()
+        for d in range(10):
+            if not Keybinder.bind(f"<Ctrl><Alt>{d}", lambda *_: None):
+                log.warning("could not claim Ctrl+Alt+%d from X (another program "
+                            "has it); it will also reach the focused window", d)
 
     # --------------------------------------------------------------- slots
     @property
