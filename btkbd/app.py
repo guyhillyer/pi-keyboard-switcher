@@ -926,6 +926,11 @@ def main():
     logging.basicConfig(
         level=logging.DEBUG if "-v" in sys.argv else logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s: %(message)s")
+    # -v is for this app's own detail. The TV libraries are chatty at debug
+    # level (websockets logs every keep-alive PING/PONG, twice a second).
+    for name in ("websockets", "bscpylgtv", "sqlitedict"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+    logging.getLogger("asyncio").setLevel(logging.INFO)
     DBusGMainLoop(set_as_default=True)
     try:
         app = App()
